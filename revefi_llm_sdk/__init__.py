@@ -4,9 +4,10 @@ import contextvars
 import logging
 import os
 from contextlib import contextmanager
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, List, Optional, Sequence
 
 from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import \
     OTLPSpanExporter
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
@@ -31,6 +32,10 @@ _SPAN_KIND_AGENT = "agent"
 _TEST_PROMPT_ID_ATTR = "revefi.test_prompt_id"
 # HTTP header the ingestor reads to map a run's traces to its test_prompt_id.
 _TEST_PROMPT_ID_HEADER = "test-prompt-id"
+
+# Most encoded span data one POST carries. The ingestor rejects an oversized body whole and the
+# exporter does not retry that, so a batch that is too large would be lost in full.
+_MAX_EXPORT_BYTES = 4 * 1024 * 1024
 
 # Current request's test_prompt_id; "" means production / no test.
 _test_prompt_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -90,11 +95,18 @@ class _TestPromptIdSpanProcessor(SpanProcessor):
 class _TestPromptIdRoutingExporter(SpanExporter):
     """Splits each batch by test_prompt_id, sending one OTLP POST per id with its `test-prompt-id` header.
     Spans without an id (production) form a single group exported with no extra header.
+    A group over the byte cap goes out as several POSTs.
     """
 
-    def __init__(self, endpoint_url: str, base_headers: dict):
+    def __init__(
+        self,
+        endpoint_url: str,
+        base_headers: dict,
+        max_export_bytes: int = _MAX_EXPORT_BYTES,
+    ):
         self._endpoint_url = endpoint_url
         self._base_headers = dict(base_headers)
+        self._max_export_bytes = max_export_bytes
         self._default_exporter = OTLPSpanExporter(
             endpoint=endpoint_url, headers=dict(base_headers)
         )
@@ -112,22 +124,48 @@ class _TestPromptIdRoutingExporter(SpanExporter):
             self._exporters_by_id[test_prompt_id] = exporter
         return exporter
 
+    def _split_by_bytes(self, spans: List[ReadableSpan]) -> List[List[ReadableSpan]]:
+        """Packs spans, in order, into chunks whose encoded size stays within the byte cap.
+        A span larger than the cap cannot be split, so it goes alone in its own chunk.
+        """
+        chunks: List[List[ReadableSpan]] = []
+        chunk: List[ReadableSpan] = []
+        chunk_bytes = 0
+        for span in spans:
+            # Encoding one span repeats the resource and scope, so the sum over a chunk
+            # overstates its real size and the chunk stays under the cap.
+            span_bytes = encode_spans([span]).ByteSize()
+            if chunk and chunk_bytes + span_bytes > self._max_export_bytes:
+                chunks.append(chunk)
+                chunk, chunk_bytes = [], 0
+            chunk.append(span)
+            chunk_bytes += span_bytes
+        if chunk:
+            chunks.append(chunk)
+        return chunks
+
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
             groups: dict = {}
             for span in spans:
                 attributes = span.attributes or {}
                 groups.setdefault(attributes.get(_TEST_PROMPT_ID_ATTR), []).append(span)
-            result = SpanExportResult.SUCCESS
-            for test_prompt_id, group in groups.items():
-                group_result = self._exporter_for(test_prompt_id).export(group)
-                if group_result != SpanExportResult.SUCCESS:
-                    result = group_result
-            return result
+            # Split every group before the first POST, so a failure here falls back to a
+            # plain export without re-sending spans that already went out.
+            posts = [
+                (test_prompt_id, chunk)
+                for test_prompt_id, group in groups.items()
+                for chunk in self._split_by_bytes(group)
+            ]
         except Exception:
             # Never drop telemetry on a routing error; fall back to a plain export.
-            logger.exception("test_prompt_id routing failed; falling back to plain export")
+            logger.exception("Span batch routing failed; falling back to plain export")
             return self._default_exporter.export(spans)
+        result = SpanExportResult.SUCCESS
+        for test_prompt_id, chunk in posts:
+            if self._exporter_for(test_prompt_id).export(chunk) != SpanExportResult.SUCCESS:
+                result = SpanExportResult.FAILURE
+        return result
 
     def shutdown(self) -> None:
         self._default_exporter.shutdown()
